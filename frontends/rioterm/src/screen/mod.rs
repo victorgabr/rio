@@ -4014,6 +4014,8 @@ impl Screen<'_> {
                 self.renderer.trail_cursor.update(
                     cursor_px_x,
                     cursor_px_y,
+                    cursor_col as f32,
+                    cursor_row as f32,
                     cell_width,
                     cell_height,
                     cursor.content,
@@ -4021,15 +4023,33 @@ impl Screen<'_> {
                     current.route_id,
                 );
 
-                let cursor_color = self.renderer.cursor_color(
-                    &current.renderable_content.term_colors,
-                    current.renderable_content.is_vi_mode,
-                );
-                self.renderer.trail_cursor.draw(
-                    &mut self.sugarloaf,
-                    scale_factor,
-                    cursor_color,
-                );
+                // Blaze-capable backends (wgpu / Metal) render the ghostty
+                // blaze shader overlay (amber smear + red accent, receding
+                // into the cursor); the rest keep the native tapered quad,
+                // which tints toward the cursor color.
+                if self.sugarloaf.supports_blaze() {
+                    self.renderer.trail_cursor.draw_blaze(
+                        &mut self.sugarloaf,
+                        origin_x,
+                        origin_y,
+                        cell_width,
+                        cell_height,
+                    );
+                } else {
+                    let cursor_color = self.renderer.cursor_color(
+                        &current.renderable_content.term_colors,
+                        current.renderable_content.is_vi_mode,
+                    );
+                    self.renderer.trail_cursor.draw(
+                        &mut self.sugarloaf,
+                        scale_factor,
+                        origin_x,
+                        origin_y,
+                        cell_width,
+                        cell_height,
+                        cursor_color,
+                    );
+                }
             }
         }
 

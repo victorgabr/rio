@@ -287,6 +287,9 @@ impl Renderer {
                     .as_deref()
                     .map(rio_backend::config::colors::hex_to_color_arr),
                 opacity: config.effects.trail_cursor_opacity,
+                // `trail-cursor-decay[0]` (ms -> s) is the blaze lifetime:
+                // the wgpu trail recedes into the cursor over this long with
+                // a cubic ease-out.
                 decay_fast: config.effects.trail_cursor_decay[0] as f32 / 1000.0,
                 decay_slow: config.effects.trail_cursor_decay[1] as f32 / 1000.0,
                 start_threshold: config.effects.trail_cursor_start_threshold as f32,

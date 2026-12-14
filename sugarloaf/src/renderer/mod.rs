@@ -8,6 +8,9 @@ pub mod vulkan;
 use crate::components::core::orthographic_projection;
 #[cfg(feature = "wgpu")]
 use crate::context::webgpu::WgpuContext;
+// The blaze uniform block is shared by the wgpu and Metal paths.
+#[cfg(any(feature = "wgpu", target_os = "macos"))]
+use crate::sugarloaf::CursorBlazeParams;
 use crate::context::{Context, ContextType};
 use crate::font::FontLibrary;
 use crate::layout::TextDimensions;
@@ -93,6 +96,11 @@ pub struct WgpuRenderer {
     /// kept separate from the kitty `image_vertex_buffer` so it cannot
     /// collide with kitty placement slots.
     background_image_vertex_buffer: wgpu::Buffer,
+    // Cursor blaze overlay: dedicated fullscreen-triangle pipeline with its
+    // own uniform buffer (see `blaze.wgsl`).
+    blaze_pipeline: wgpu::RenderPipeline,
+    blaze_bind_group: wgpu::BindGroup,
+    blaze_uniform_buffer: wgpu::Buffer,
 }
 
 /// GPU-side uniforms shared by every Metal pipeline.
@@ -269,6 +277,10 @@ pub struct MetalRenderer {
     input_colorspace: u8,
     // Image pipeline (separate from text)
     image_pipeline_state: RenderPipelineState,
+    /// Cursor blaze overlay pipeline: fullscreen SDF pass with
+    /// premultiplied blend (see `blaze.metal`). Mirrors the wgpu
+    /// `blaze_pipeline`; shares the `BlazeUniforms` block with it.
+    blaze_pipeline_state: RenderPipelineState,
     /// Pool of equally-sized buffers, one acquired per in-flight frame.
     /// All per-frame data (text vertices, quad instances, image instances,
     /// bg fill, bg image instance) bump-allocates from the acquired buffer.
@@ -540,12 +552,64 @@ impl MetalRenderer {
             .new_render_pipeline_state(&image_pipeline_descriptor)
             .expect("Failed to create image pipeline state");
 
+        // Cursor blaze overlay: fullscreen triangle synthesised by the
+        // vertex shader (no vertex buffer), one fragment SDF pass,
+        // premultiplied blend — same uniform block + blend as the wgpu
+        // blaze pipeline (see `blaze.metal` / `blaze.wgsl`).
+        let blaze_library = context
+            .device
+            .new_library_with_source(
+                include_str!("blaze.metal"),
+                &CompileOptions::new(),
+            )
+            .expect("Failed to create cursor blaze shader library");
+        let blaze_vertex_fn = blaze_library
+            .get_function("blaze_vs", None)
+            .expect("Failed to get blaze vertex function");
+        let blaze_fragment_fn = blaze_library
+            .get_function("blaze_fs", None)
+            .expect("Failed to get blaze fragment function");
+
+        let blaze_pipeline_descriptor = RenderPipelineDescriptor::new();
+        blaze_pipeline_descriptor.set_vertex_function(Some(&blaze_vertex_fn));
+        blaze_pipeline_descriptor.set_fragment_function(Some(&blaze_fragment_fn));
+        // No vertex descriptor — the vertex shader synthesises the
+        // fullscreen triangle from `vertex_id`.
+
+        let blaze_color_attachment = blaze_pipeline_descriptor
+            .color_attachments()
+            .object_at(0)
+            .unwrap();
+        // Must match the drawable format in `context/metal.rs` — plain
+        // `BGRA8Unorm`, gamma-space blending (see `blaze.metal`'s
+        // colour-space note).
+        blaze_color_attachment.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+        blaze_color_attachment.set_blending_enabled(true);
+        // Premultiplied alpha: One / OneMinusSrcAlpha — mirrors the wgpu
+        // blaze pipeline and the `blaze.wgsl` compositing note. The
+        // shader outputs `painted * coverage` with rgb already scaled by
+        // the coverage it carries.
+        blaze_color_attachment.set_source_rgb_blend_factor(MTLBlendFactor::One);
+        blaze_color_attachment
+            .set_destination_rgb_blend_factor(MTLBlendFactor::OneMinusSourceAlpha);
+        blaze_color_attachment.set_rgb_blend_operation(MTLBlendOperation::Add);
+        blaze_color_attachment.set_source_alpha_blend_factor(MTLBlendFactor::One);
+        blaze_color_attachment
+            .set_destination_alpha_blend_factor(MTLBlendFactor::OneMinusSourceAlpha);
+        blaze_color_attachment.set_alpha_blend_operation(MTLBlendOperation::Add);
+
+        let blaze_pipeline_state = context
+            .device
+            .new_render_pipeline_state(&blaze_pipeline_descriptor)
+            .expect("Failed to create cursor blaze render pipeline state");
+
         Self {
             pipeline_state,
             instanced_pipeline_state,
             sampler,
             input_colorspace,
             image_pipeline_state,
+            blaze_pipeline_state,
             instance_buffer_pool: Arc::new(Mutex::new(InstanceBufferPool::new())),
         }
     }
@@ -1574,6 +1638,86 @@ impl Renderer {
         true
     }
 
+    /// Draw the cursor blaze overlay into the active Metal render pass, if
+    /// any. `params` is `None` when the trail is not animating, or fully
+    /// transparent; the pass is then a no-op (framebuffer untouched).
+    ///
+    /// Mirrors `WgpuRenderer::draw_cursor_blaze`: same 96-byte uniform
+    /// block (see `BlazeUniforms` / `blaze.metal`), same premultiplied
+    /// One / OneMinusSrcAlpha blend. The colour-space handling is
+    /// Metal-specific — the shader routes the painted rgb through
+    /// `prepare_output_rgb` (see `blaze.metal`'s colour-space note). The
+    /// full `Globals` block rides buffer(1) exactly as in the other Metal
+    /// pipelines (the blaze ignores its transform; MSL forbids scalar
+    /// buffer parameters, so `input_colorspace` travels inside the
+    /// struct).
+    #[cfg(target_os = "macos")]
+    fn draw_cursor_blaze_metal(
+        brush: &MetalRenderer,
+        render_encoder: &metal::RenderCommandEncoderRef,
+        context: &MetalContext,
+        globals: &Globals,
+        params: Option<&CursorBlazeParams>,
+    ) {
+        let Some(params) = params else {
+            return;
+        };
+        if params.opacity <= 0.0 {
+            return;
+        }
+
+        // Feather widths: ghostty measures them where the viewport height
+        // spans 2.0, so physical pixels = 0.5 * n * height — the same
+        // conversion as the wgpu path.
+        let h = context.size.height;
+        let uniforms = BlazeUniforms {
+            // rect is TL TR BR BL (y-down): left = TL.x, top = TL.y,
+            // right = BR.x, bottom = BR.y.
+            cur_rect: [
+                params.rect[0][0],
+                params.rect[0][1],
+                params.rect[2][0],
+                params.rect[2][1],
+            ],
+            prev_centre: params.prev_centre,
+            progress: params.progress,
+            opacity: params.opacity,
+            trail_color: params.trail_color,
+            accent_color: params.accent_color,
+            feather_px: [
+                0.5 * BLAZE_TRAIL_MOD * h,
+                0.5 * BLAZE_TRAIL_FILL * h,
+                0.5 * BLAZE_GLOW_OFFSET * h,
+                0.5 * BLAZE_GLOW_WIDTH * h,
+            ],
+            viewport: [context.size.width, context.size.height],
+            _pad: [0.0; 2],
+        };
+
+        render_encoder.set_render_pipeline_state(&brush.blaze_pipeline_state);
+        // Uniforms inline via setBytes — no pool buffer needed for the
+        // 96-byte block. Each command buffer gets its own copy at encode
+        // time, so the 3 in-flight frames never race (same pattern as the
+        // `Globals` upload in `MetalRenderer::render`).
+        let uniforms_ptr =
+            &uniforms as *const BlazeUniforms as *const std::ffi::c_void;
+        render_encoder.set_fragment_bytes(
+            0,
+            mem::size_of::<BlazeUniforms>() as u64,
+            uniforms_ptr,
+        );
+        // `Globals` (transform + `input_colorspace`) at buffer(1), the
+        // same inline upload the other pipelines use.
+        let globals_ptr = globals as *const Globals as *const std::ffi::c_void;
+        render_encoder.set_fragment_bytes(
+            1,
+            mem::size_of::<Globals>() as u64,
+            globals_ptr,
+        );
+
+        render_encoder.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
+    }
+
     /// Full-screen GPU bg-color fill — runs first every frame on a
     /// transparent-cleared surface. Drives the bg through the shader's
     /// `prepare_output_rgb` so the colorspace + transfer-curve work
@@ -2152,9 +2296,27 @@ impl Renderer {
         }
     }
 
+    /// Dispatch the cursor blaze overlay to the wgpu backend. A no-op on
+    /// every other backend — Metal draws its own blaze in `render_metal`
+    /// (see `Sugarloaf::supports_blaze`), and Vulkan / CPU keep their
+    /// native trails.
+    #[cfg(feature = "wgpu")]
+    pub fn draw_cursor_blaze(
+        &self,
+        ctx: &mut WgpuContext,
+        rpass: &mut wgpu::RenderPass<'_>,
+        params: Option<&CursorBlazeParams>,
+    ) {
+        if let RendererType::Wgpu(brush) = &self.brush_type {
+            brush.draw_cursor_blaze(ctx, rpass, params);
+        }
+    }
+
     /// Drive an entire Metal frame: acquire a pooled buffer, encode all
-    /// passes (bg fill, bg image, BelowText images, text/quads, AboveText
-    /// images) into a single render command encoder, present and commit.
+    /// passes (bg fill, bg image, BelowText images, text/quads, cursor
+    /// blaze, AboveText images) into a single render command encoder,
+    /// present and commit. `cursor_blaze` is `None` when the trail is not
+    /// animating (see `Sugarloaf::supports_blaze`).
     ///
     /// On buffer overflow we end encoding, drop the partial command
     /// buffer (never committed), grow the pool, and retry the frame.
@@ -2171,6 +2333,7 @@ impl Renderer {
         bg_color: Option<[f32; 4]>,
         grids: &mut [(&mut crate::grid::GridRenderer, crate::grid::GridUniforms)],
         text: &mut crate::text::Text,
+        cursor_blaze: Option<&CursorBlazeParams>,
     ) {
         use block::ConcreteBlock;
         use std::cell::Cell as StdCell;
@@ -2282,6 +2445,10 @@ impl Renderer {
             //   ↓
             //   grid text pass (per panel)
             //   ↓
+            //   cursor blaze (SDF overlay — same slot as the wgpu
+            //   path's `draw_cursor_blaze`: on top of the grid, under
+            //   the rich-text UI)
+            //   ↓
             //   kitty z >= 0  (AboveText)
             //   ↓
             //   rich-text UI overlays (brush.render)
@@ -2328,6 +2495,19 @@ impl Renderer {
                     for (grid, uniforms) in grids.iter_mut() {
                         grid.render_text_metal(render_encoder, frame, uniforms);
                     }
+                    // Cursor blaze overlay: on top of the grid content,
+                    // under the kitty AboveText images + rich-text UI —
+                    // same slot as the wgpu path's `draw_cursor_blaze`.
+                    // No-op when the trail is not animating. Uniforms
+                    // ride inline via `set_fragment_bytes`, so this draw
+                    // cannot overflow the instance buffer.
+                    Self::draw_cursor_blaze_metal(
+                        brush,
+                        render_encoder,
+                        context,
+                        &globals,
+                        cursor_blaze,
+                    );
                     if has_images
                         && !Self::draw_images_metal(
                             &self.image_draws,
@@ -2620,6 +2800,50 @@ impl Renderer {
             RendererType::Cpu => {}
         }
     }
+}
+
+/// ghostty feather tunables for the cursor blaze, in a space where the
+/// viewport height spans 2.0; multiplied by `0.5 * viewport_height` to get
+/// physical pixels (see `blaze.wgsl` / `blaze.metal`). Mirrors the slang
+/// `var` defaults.
+#[cfg(any(feature = "wgpu", target_os = "macos"))]
+const BLAZE_TRAIL_MOD: f32 = 0.007;
+#[cfg(any(feature = "wgpu", target_os = "macos"))]
+const BLAZE_TRAIL_FILL: f32 = 0.006;
+#[cfg(any(feature = "wgpu", target_os = "macos"))]
+const BLAZE_GLOW_OFFSET: f32 = 0.002;
+#[cfg(any(feature = "wgpu", target_os = "macos"))]
+const BLAZE_GLOW_WIDTH: f32 = 0.004;
+
+/// GPU uniform block for the cursor blaze overlay. Mirrors `BlazeUniforms`
+/// in `blaze.wgsl` / `blaze.metal` field for field: `#[repr(C)]` + an
+/// explicit `_pad` keep the Rust layout exactly 96 bytes (16-aligned),
+/// which is what wgpu validates the bound buffer against (and what the
+/// Metal `set_fragment_bytes` upload copies verbatim).
+#[cfg(any(feature = "wgpu", target_os = "macos"))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
+struct BlazeUniforms {
+    /// Cursor rect, physical pixels, y DOWN (top-left origin):
+    /// left, top, right, bottom.
+    cur_rect: [f32; 4],
+    /// Previous cursor centre, physical pixels, y DOWN.
+    prev_centre: [f32; 2],
+    /// Raw animation progress (age / duration), 0..1.
+    progress: f32,
+    /// Overall opacity multiplier.
+    opacity: f32,
+    /// Fill + inner glow colour (amber), sRGB-encoded.
+    trail_color: [f32; 4],
+    /// Accent border + outer glow colour (red), sRGB-encoded.
+    accent_color: [f32; 4],
+    /// Feather widths in physical pixels: trail border offset, amber fill
+    /// feather, cursor glow inner offset, cursor glow feather.
+    feather_px: [f32; 4],
+    /// Viewport size in physical pixels.
+    viewport: [f32; 2],
+    /// Trailing pad to 96 bytes; mirrors the WGSL `_pad`.
+    _pad: [f32; 2],
 }
 
 #[cfg(feature = "wgpu")]
@@ -3042,12 +3266,117 @@ impl WgpuRenderer {
         });
 
         let background_image_vertex_buffer =
-            context.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("background image instance buffer"),
-                size: mem::size_of::<ImageInstance>() as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            context
+                .device
+                .create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("background image instance buffer"),
+                    size: mem::size_of::<ImageInstance>() as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+
+        // Cursor blaze overlay: fullscreen triangle synthesised by the vertex
+        // shader (no vertex buffers), one fragment SDF pass, premultiplied
+        // blend (see `blaze.wgsl`).
+        let blaze_shader = context.device.create_shader_module(
+            wgpu::ShaderModuleDescriptor {
+                label: Some("cursor blaze shader"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
+                    "blaze.wgsl"
+                ))),
+            },
+        );
+        let blaze_bind_group_layout = context.device.create_bind_group_layout(
+            &wgpu::BindGroupLayoutDescriptor {
+                label: Some("cursor blaze bind group layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            mem::size_of::<BlazeUniforms>() as wgpu::BufferAddress,
+                        ),
+                    },
+                    count: None,
+                }],
+            },
+        );
+        let blaze_pipeline_layout = context.device.create_pipeline_layout(
+            &wgpu::PipelineLayoutDescriptor {
+                label: Some("cursor blaze pipeline layout"),
+                bind_group_layouts: &[Some(&blaze_bind_group_layout)],
+                ..Default::default()
+            },
+        );
+        let blaze_uniform_buffer = context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cursor blaze uniforms"),
+            size: mem::size_of::<BlazeUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let blaze_bind_group = context.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cursor blaze bind group"),
+            layout: &blaze_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &blaze_uniform_buffer,
+                    offset: 0,
+                    size: None,
+                }),
+            }],
+        });
+        let blaze_pipeline = context.device.create_render_pipeline(
+            &wgpu::RenderPipelineDescriptor {
+                cache: None,
+                label: Some("cursor blaze pipeline"),
+                layout: Some(&blaze_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    module: &blaze_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    module: &blaze_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: context.format,
+                        // Premultiplied alpha: the shader outputs
+                        // `painted * coverage` (rgb already scaled by the
+                        // coverage it carries), so src = One. See blaze.wgsl.
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+            },
+        );
 
         WgpuRenderer {
             layout_bind_group,
@@ -3065,7 +3394,58 @@ impl WgpuRenderer {
             image_bind_group_layout,
             image_vertex_buffer,
             background_image_vertex_buffer,
+            blaze_pipeline,
+            blaze_bind_group,
+            blaze_uniform_buffer,
         }
+    }
+
+    /// Draw the cursor blaze overlay into the current render pass, if any.
+    /// `params` is `None` when the trail is not animating; the pass is then
+    /// a no-op (the framebuffer is untouched).
+    pub fn draw_cursor_blaze(
+        &self,
+        ctx: &mut WgpuContext,
+        rpass: &mut wgpu::RenderPass<'_>,
+        params: Option<&CursorBlazeParams>,
+    ) {
+        let Some(params) = params else {
+            return;
+        };
+        if params.opacity <= 0.0 {
+            return;
+        }
+
+        // Feather widths: ghostty measures them where the viewport height
+        // spans 2.0, so physical pixels = 0.5 * n * height.
+        let h = ctx.size.height;
+        let uniforms = BlazeUniforms {
+            // rect is TL TR BR BL (y-down): left = TL.x, top = TL.y,
+            // right = BR.x, bottom = BR.y.
+            cur_rect: [
+                params.rect[0][0],
+                params.rect[0][1],
+                params.rect[2][0],
+                params.rect[2][1],
+            ],
+            prev_centre: params.prev_centre,
+            progress: params.progress,
+            opacity: params.opacity,
+            trail_color: params.trail_color,
+            accent_color: params.accent_color,
+            feather_px: [
+                0.5 * BLAZE_TRAIL_MOD * h,
+                0.5 * BLAZE_TRAIL_FILL * h,
+                0.5 * BLAZE_GLOW_OFFSET * h,
+                0.5 * BLAZE_GLOW_WIDTH * h,
+            ],
+            viewport: [ctx.size.width, ctx.size.height],
+            _pad: [0.0; 2],
+        };
+        ctx.queue.write_buffer(&self.blaze_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        rpass.set_pipeline(&self.blaze_pipeline);
+        rpass.set_bind_group(0, &self.blaze_bind_group, &[]);
+        rpass.draw(0..3, 0..1);
     }
 
     #[inline]

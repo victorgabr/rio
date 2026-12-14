@@ -20,6 +20,27 @@ use raw_window_handle::{
 };
 use state::SugarState;
 
+/// Parameters for the cursor blaze overlay (wgpu + Metal backends). Built
+/// by the frontend's trail animation each frame; queued via
+/// `Sugarloaf::draw_cursor_blaze` and read by the blaze-capable render
+/// passes (see `Sugarloaf::supports_blaze`).
+#[derive(Clone, Copy, Debug)]
+pub struct CursorBlazeParams {
+    /// Cursor rect in physical pixels, y DOWN (top-left origin):
+    /// TL TR BR BL.
+    pub rect: [[f32; 2]; 4],
+    /// Previous cursor centre in physical pixels, y DOWN.
+    pub prev_centre: [f32; 2],
+    /// Raw animation progress (age / duration), 0..1.
+    pub progress: f32,
+    /// Fill + inner glow colour (amber by default), sRGB-encoded.
+    pub trail_color: [f32; 4],
+    /// Accent border + outer glow colour (red), sRGB-encoded.
+    pub accent_color: [f32; 4],
+    /// Overall opacity multiplier (visibility ramp * configured opacity).
+    pub opacity: f32,
+}
+
 pub struct Sugarloaf<'a> {
     // NOTE: field order is load-bearing for the Vulkan backend. Rust
     // drops struct fields in declaration order, and any field that
@@ -63,6 +84,11 @@ pub struct Sugarloaf<'a> {
     /// Rebuilt by `Renderer::run` for dirty panels each frame.
     pub image_overlays:
         rustc_hash::FxHashMap<usize, Vec<crate::sugarloaf::graphics::GraphicOverlay>>,
+    /// Cursor blaze overlay for the next blaze-capable render (wgpu /
+    /// Metal — set by `draw_cursor_blaze`, cleared by `reset` /
+    /// `discard_frame`). Plain data — no GPU handles, so its position
+    /// here is not load-bearing.
+    cursor_blaze: Option<CursorBlazeParams>,
     /// Owned context (device + swapchain + queue). Last so the device
     /// outlives every Vulkan-handle-owning field above. See note at
     /// the top of the struct.
@@ -262,6 +288,7 @@ impl Sugarloaf<'_> {
             font_cache,
             text,
             image_overlays: rustc_hash::FxHashMap::default(),
+            cursor_blaze: None,
         };
 
         Ok(instance)
@@ -858,12 +885,53 @@ impl Sugarloaf<'_> {
     #[inline]
     pub fn add_layers(&mut self, _quantity: usize) {}
 
+    /// Queue the cursor blaze overlay for the next blaze-capable render
+    /// (wgpu / Metal — see [`Sugarloaf::supports_blaze`]). The params are
+    /// consumed by the render pass and cleared by `reset` /
+    /// `discard_frame`; on backends without blaze support (Vulkan / CPU)
+    /// the field is never read, so calling this there is harmless (the
+    /// frontend only calls it when [`Sugarloaf::supports_blaze`]).
+    #[inline]
+    pub fn draw_cursor_blaze(&mut self, params: CursorBlazeParams) {
+        self.cursor_blaze = Some(params);
+    }
+
+    /// `true` when the active backend is the wgpu renderer. Note: the
+    /// cursor blaze is not wgpu-only — Metal draws it too; see
+    /// [`Sugarloaf::supports_blaze`].
+    #[inline]
+    pub fn is_wgpu(&self) -> bool {
+        match &self.ctx.inner {
+            #[cfg(feature = "wgpu")]
+            crate::context::ContextType::Wgpu(_) => true,
+            _ => false,
+        }
+    }
+
+    /// `true` when the active backend renders the cursor blaze shader
+    /// overlay (wgpu + Metal). The remaining backends (Vulkan / CPU)
+    /// keep the native tapered-quad trail, which tints toward the
+    /// cursor color.
+    #[inline]
+    pub fn supports_blaze(&self) -> bool {
+        match &self.ctx.inner {
+            #[cfg(feature = "wgpu")]
+            crate::context::ContextType::Wgpu(_) => true,
+            #[cfg(target_os = "macos")]
+            crate::context::ContextType::Metal(_) => true,
+            _ => false,
+        }
+    }
+
     #[inline]
     pub fn reset(&mut self) {
         self.state.reset();
         // Drop this frame's UI text instances — overlays re-record
         // next frame (immediate mode).
         self.text.clear();
+        // The cursor blaze is per-frame; a new one is queued by
+        // `draw_cursor_blaze` on the frames that animate the trail.
+        self.cursor_blaze = None;
     }
 
     /// Remove an image's pixel data and its cached GPU texture.
@@ -895,6 +963,7 @@ impl Sugarloaf<'_> {
         self.renderer.discard_frame_batches();
         self.state.reset();
         self.text.clear();
+        self.cursor_blaze = None;
     }
 
     #[inline]
@@ -997,8 +1066,13 @@ impl Sugarloaf<'_> {
         let bg_color = self
             .background_color
             .map(|c| [c.r as f32, c.g as f32, c.b as f32, c.a as f32]);
-        self.renderer
-            .render_metal(ctx, bg_color, grids, &mut self.text);
+        self.renderer.render_metal(
+            ctx,
+            bg_color,
+            grids,
+            &mut self.text,
+            self.cursor_blaze.as_ref(),
+        );
 
         self.reset();
     }
@@ -1218,6 +1292,11 @@ impl Sugarloaf<'_> {
                 grid.render_bg_wgpu(&mut rpass, uniforms);
                 grid.render_text_wgpu(&mut rpass, uniforms);
             }
+
+            // Cursor blaze overlay: on top of the grid content, under the
+            // rich-text UI. A no-op when the trail is not animating.
+            self.renderer
+                .draw_cursor_blaze(ctx, &mut rpass, self.cursor_blaze.as_ref());
 
             self.renderer.render(ctx, &mut rpass);
 
