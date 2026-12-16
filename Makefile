@@ -64,6 +64,29 @@ $(APP_NAME)-%: $(TARGET)-%
 install-terminfo:
 	@tic -xe xterm-rio,rio -o $(APP_EXTRAS_DIR) $(TERMINFO)
 
+# Fork install path. The targets above build universal binaries, so they need
+# both rustup targets plus lipo; these build for the host architecture only,
+# so `make install-app` is one command from a clean checkout.
+APP_VERSION = $(shell sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+APP_STAMP = $(shell date +%Y%m%d%H%M%S)
+LSREGISTER = /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+
+.PHONY: app-native install-app
+app-native: ## Build target/release/osx/Rio.app for this machine, signed ad-hoc
+	cargo build --release
+	@mkdir -p $(APP_BINARY_DIR) $(APP_EXTRAS_DIR)
+	@cp -fRp $(APP_TEMPLATE) $(TARGET_DIR_OSX)
+	@cp -fp $(APP_BINARY) $(APP_BINARY_DIR)
+	@perl -pi -e 's/\{\{\.Version\}\}/$(APP_VERSION)/g; s/\{\{\.Now\.Format "20060102150405"\}\}/$(APP_STAMP)/' "$(TARGET_DIR_OSX)/$(APP_NAME)/Contents/Info.plist"
+	@codesign --force --deep --sign - "$(TARGET_DIR_OSX)/$(APP_NAME)"
+	@echo "Created '$(APP_NAME)' in '$(TARGET_DIR_OSX)'"
+
+install-app: app-native ## Replace /Applications/Rio.app with the build above
+	@rm -rf /Applications/$(APP_NAME)
+	@cp -Rp "$(TARGET_DIR_OSX)/$(APP_NAME)" /Applications/
+	@$(LSREGISTER) -f /Applications/$(APP_NAME)
+	@echo "Installed /Applications/$(APP_NAME)"
+
 .PHONY: librio-ctest librio-xcframework
 librio-ctest:
 	cargo build -p librio
